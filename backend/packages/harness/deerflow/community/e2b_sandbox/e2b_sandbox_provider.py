@@ -372,6 +372,13 @@ class E2BSandboxProvider(SandboxProvider):
             max_workers=acquire_workers,
             thread_name_prefix="e2b-sandbox-acquire",
         )
+        # Cold callers that wait for capacity keep an acquire worker for the
+        # whole wait. A cached sandbox needs no capacity slot, so its reuse is
+        # dispatched here instead of queuing behind those waiters.
+        self._reuse_executor = ThreadPoolExecutor(
+            max_workers=acquire_workers,
+            thread_name_prefix="e2b-sandbox-reuse",
+        )
         self._ownership_config = resolve_ownership_config(
             self._config.get("ownership"),
             stream_bridge=self._config.get("stream_bridge"),
@@ -634,7 +641,23 @@ class E2BSandboxProvider(SandboxProvider):
         effective_user_id = self._effective_acquire_user_id(user_id)
         loop = asyncio.get_running_loop()
         acquire = partial(self.acquire, thread_id, user_id=effective_user_id)
-        return await loop.run_in_executor(self._acquire_executor, acquire)
+        # A thread that already owns a cached sandbox is served without
+        # reserving capacity, so it must not wait for an acquire worker that a
+        # cold caller holds while it blocks on capacity.
+        executor = self._reuse_executor if self._has_cached_sandbox(thread_id, effective_user_id) else self._acquire_executor
+        return await loop.run_in_executor(executor, acquire)
+
+    def _has_cached_sandbox(self, thread_id: str | None, user_id: str) -> bool:
+        """Report whether ``thread_id`` maps to a live entry in the local cache.
+
+        Cheap by design: it only reads the two dicts under ``_lock`` and leaves
+        liveness probing to the worker that runs the reuse path.
+        """
+        if not thread_id:
+            return False
+        with self._lock:
+            sandbox_id = self._thread_sandboxes.get(self._thread_key(thread_id, user_id))
+            return sandbox_id is not None and sandbox_id in self._sandboxes
 
     def _acquire_internal(self, thread_id: str | None, *, user_id: str) -> str:
         # The serializer may have queued this caller before shutdown started.
@@ -3157,6 +3180,9 @@ class E2BSandboxProvider(SandboxProvider):
         executor = getattr(self, "_acquire_executor", None)
         if executor is not None:
             executor.shutdown(wait=False, cancel_futures=True)
+        reuse_executor = getattr(self, "_reuse_executor", None)
+        if reuse_executor is not None:
+            reuse_executor.shutdown(wait=False, cancel_futures=True)
 
         logger.info(
             "Shutting down E2BSandboxProvider: %d active + %d warm sandboxes",

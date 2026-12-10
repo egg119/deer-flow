@@ -280,6 +280,8 @@ def _make_provider(
     provider._sandboxes = {}
     provider._thread_sandboxes = {}
     provider._acquire_serializer = AcquireSerializer(thread_name_prefix="e2b-sandbox-lock-wait")
+    provider._acquire_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="e2b-sandbox-acquire")
+    provider._reuse_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="e2b-sandbox-reuse")
     provider._mount_results = {}
     provider._warm_pool = OrderedDict()
     provider._eviction_tombstones = set()
@@ -3617,6 +3619,59 @@ def test_shutdown_only_kills_sandboxes_owned_by_current_instance(monkeypatch):
     assert owned_client.killed is True
     assert peer_client.killed is False
     assert peer_client.closed is True
+
+
+def test_async_reuse_of_a_cached_sandbox_is_not_behind_capacity_waits(monkeypatch, tmp_path):
+    """A cached sandbox stays reusable while every acquire worker waits for capacity."""
+    _setup_paths(monkeypatch, tmp_path)
+    provider = _make_provider(replicas=1, acquire_timeout=1)
+    monkeypatch.setattr(provider, "_skill_projection_mounts", lambda *args: [])
+    sdk = _install_fake_sdk(monkeypatch, provider)
+    workers = max(4, min(32, provider._capacity_limit() + 1))
+    provider._acquire_executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="test-acquire")
+    provider._reuse_executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="test-reuse")
+    cold_pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="test-cold")
+    caller_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="test-caller")
+    cold: list[Any] = []
+    released = threading.Event()
+    try:
+        first_id = asyncio.run(provider.acquire_async("t1", user_id="u1"))
+        assert len(sdk.create_calls) == 1
+        reserved_before = provider._reserved_slots
+
+        waiting = threading.Semaphore(0)
+        real_reserve = provider._reserve_capacity
+
+        def hold_capacity_wait(thread_id, user_id, **kwargs):
+            waiting.release()
+            released.wait(timeout=30)
+            return real_reserve(thread_id, user_id, **kwargs)
+
+        monkeypatch.setattr(provider, "_reserve_capacity", hold_capacity_wait)
+
+        def acquire_in_a_loop(thread_id):
+            return asyncio.run(provider.acquire_async(thread_id, user_id="u1"))
+
+        # Distinct thread keys keep same-thread serialization out of this case.
+        cold = [cold_pool.submit(acquire_in_a_loop, f"cold-{index}") for index in range(workers)]
+        for _ in range(workers):
+            assert waiting.acquire(timeout=30)
+
+        # Every acquire worker now waits for capacity; the cached thread still
+        # has to be served from its own cache entry.
+        reuse = caller_pool.submit(acquire_in_a_loop, "t1")
+        assert reuse.result(timeout=10) == first_id
+        assert len(sdk.create_calls) == 1
+        assert provider._reserved_slots == reserved_before
+    finally:
+        released.set()
+        cold_pool.shutdown(wait=True)
+        caller_pool.shutdown(wait=True)
+        provider._acquire_executor.shutdown(wait=True)
+        provider._reuse_executor.shutdown(wait=True)
+    # The cold callers lose the capacity race; only the reuse result is asserted.
+    for future in cold:
+        future.exception()
 
 
 def _setup_paths(monkeypatch, tmp_path):
