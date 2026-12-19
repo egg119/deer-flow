@@ -3049,3 +3049,98 @@ def test_gpt6_explicit_use_responses_api_false_keeps_sampling_parameters(monkeyp
     assert captured.get("temperature") == 0.4
     assert captured.get("top_p") == 0.8
     assert captured.get("top_logprobs") == 2
+
+
+# ---------------------------------------------------------------------------
+# wrapper selection follows the resolved class, not the configured `use` string
+# ---------------------------------------------------------------------------
+
+_DEEPSEEK_USES = ("langchain_deepseek:ChatDeepSeek", "langchain_deepseek.chat_models:ChatDeepSeek")
+_GEMINI_USES = ("langchain_google_genai:ChatGoogleGenerativeAI", "langchain_google_genai.chat_models:ChatGoogleGenerativeAI")
+
+
+def _wrapper_config(use: str, model: str) -> AppConfig:
+    return AppConfig.model_validate(
+        {
+            "sandbox": {"use": "deerflow.sandbox.local:LocalSandboxProvider"},
+            "models": [{"name": "wrapper", "use": use, "model": model, "api_key": "offline-test-key"}],
+        }
+    )
+
+
+def _deepseek_wrapper(use: str, **kwargs):
+    return factory_module.create_chat_model("wrapper", app_config=_wrapper_config(use, "deepseek-chat"), attach_tracing=False, **kwargs)
+
+
+def _gemini_wrapper(use: str, model: str = "gemini-2.5-flash"):
+    return factory_module.create_chat_model("wrapper", app_config=_wrapper_config(use, model), attach_tracing=False)
+
+
+@pytest.mark.parametrize("use", _DEEPSEEK_USES)
+def test_deepseek_uses_the_guarded_class_for_every_import_path(use):
+    from deerflow.models.patched_deepseek import GuardedChatDeepSeek
+
+    assert isinstance(_deepseek_wrapper(use), GuardedChatDeepSeek)
+
+
+@pytest.mark.parametrize("use", _DEEPSEEK_USES)
+def test_deepseek_empty_choices_raise_a_typed_error_for_every_import_path(use):
+    import httpx
+    from langchain_core.messages import HumanMessage
+
+    from deerflow.models.response_errors import EmptyModelResponseError
+
+    transport = httpx.MockTransport(
+        lambda _request: httpx.Response(
+            200,
+            json={"id": "chatcmpl-empty", "object": "chat.completion", "created": 1, "model": "deepseek-chat", "choices": []},
+        )
+    )
+    with httpx.Client(transport=transport, trust_env=False) as client:
+        model = _deepseek_wrapper(use, http_client=client, max_retries=0)
+        with pytest.raises(EmptyModelResponseError):
+            model.invoke([HumanMessage("hi")])
+
+
+@pytest.mark.parametrize("use", _DEEPSEEK_USES)
+def test_deepseek_cut_tool_stream_is_marked_for_every_import_path(use):
+    import json
+
+    import httpx
+    from langchain_core.messages import HumanMessage
+
+    from deerflow.models.response_errors import STREAM_TRUNCATED_METADATA_KEY
+
+    # The stream closes after the tool-call delta without a finish_reason chunk.
+    chunk = {
+        "id": "chatcmpl-cut",
+        "object": "chat.completion.chunk",
+        "created": 1,
+        "model": "deepseek-chat",
+        "choices": [
+            {
+                "index": 0,
+                "delta": {"role": "assistant", "tool_calls": [{"index": 0, "id": "call_1", "type": "function", "function": {"name": "lookup", "arguments": '{"id"'}}]},
+                "finish_reason": None,
+            }
+        ],
+    }
+    body = f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n"
+    transport = httpx.MockTransport(lambda _request: httpx.Response(200, headers={"content-type": "text/event-stream"}, text=body))
+    with httpx.Client(transport=transport, trust_env=False) as client:
+        chunks = list(_deepseek_wrapper(use, http_client=client, max_retries=0).stream([HumanMessage("hi")]))
+    assert any(c.response_metadata.get(STREAM_TRUNCATED_METADATA_KEY) for c in chunks)
+
+
+@pytest.mark.parametrize("use", _GEMINI_USES)
+def test_gemini_uses_the_deerflow_class_for_every_import_path(use):
+    from deerflow.models.gemini import GeminiChatModel
+
+    assert type(_gemini_wrapper(use)) is GeminiChatModel
+
+
+@pytest.mark.parametrize("use", _GEMINI_USES)
+def test_gemini_flash_uses_the_deerflow_class_for_every_import_path(use):
+    from deerflow.models.gemini import Gemini38FlashChatModel
+
+    assert type(_gemini_wrapper(use, "gemini-3.8-flash")) is Gemini38FlashChatModel
